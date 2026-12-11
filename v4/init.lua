@@ -7,6 +7,7 @@ pcall(require, "sd-backup")  -- optional personal module (DJI SD card backup); a
 
 local dictateTask = nil
 local state = "idle"  -- idle / recording / processing
+local refreshMicButton = function() end  -- replaced by the iTerm2 mic button below
 local liveCanvas = nil
 local liveTimer = nil
 local startTime = 0
@@ -28,6 +29,7 @@ local function hslog(msg)
 end
 local dictateWatchdog = nil
 local dictateCancelled = false
+local escArmedAt = nil  -- time of the first ESC during recording (double ESC cancels)
 
 -- Stop `rec` by the PID it wrote, not by pkill pattern: a fast double-tap can
 -- fire before `rec` exists, and a pattern-matched signal is then lost forever.
@@ -86,10 +88,14 @@ local function destroyOverlay()
     if liveCanvas then liveCanvas:delete(); liveCanvas = nil end
 end
 
+local stuckTimer = nil  -- per-stop timer: escalates a stuck stop, then resets
+
 local function resetDictation()
     if dictateWatchdog then dictateWatchdog:stop(); dictateWatchdog = nil end
+    if stuckTimer then stuckTimer:stop(); stuckTimer = nil end
     destroyOverlay()
     state = "idle"
+    refreshMicButton()
     dictateTask = nil
 end
 
@@ -195,7 +201,7 @@ local function cancelDictation()
     return true
 end
 
-hs.hotkey.bind({"ctrl"}, "d", function()
+local function toggleDictation()
     if state == "processing" then
         -- Cannot start a new one yet. Say so: a silently dropped press is
         -- indistinguishable from a broken hotkey.
@@ -207,7 +213,38 @@ hs.hotkey.bind({"ctrl"}, "d", function()
     if state == "recording" then
         -- Stop recording
         state = "processing"
+        refreshMicButton()
         showProcessing()
+        hslog("stop")
+        -- 2026-10-13: "Processing..." could sit for minutes with nothing in the
+        -- log (rec ignoring SIGINT, or a hung step after it). At 3s, if rec is
+        -- still alive (dictate.sh removes the PID file once rec exits), send
+        -- TERM. At 45s, give up: keep the audio in rescue/ and free Ctrl+D.
+        local stopAt = hs.timer.secondsSinceEpoch()
+        stuckTimer = hs.timer.doEvery(3, function()
+            if state ~= "processing" then return end
+            local elapsed = hs.timer.secondsSinceEpoch() - stopAt
+            local f = io.open(dictatePidFile, "r")
+            if f then
+                local pid = (f:read("*a") or ""):match("%d+")
+                f:close()
+                if pid then
+                    hslog("stop: rec still running after " .. math.floor(elapsed) .. "s, sending TERM")
+                    os.execute("kill -TERM " .. pid .. " 2>/dev/null")
+                end
+            end
+            if elapsed >= 45 then
+                local rescue = os.getenv("HOME") .. "/.claude-local/hammerspoon/rescue"
+                local dest = rescue .. "/" .. os.date("%Y%m%d-%H%M%S") .. ".wav"
+                os.execute("mkdir -p '" .. rescue .. "' && chmod 700 '" .. rescue
+                           .. "' && cp /tmp/hs_dictate.wav '" .. dest .. "' 2>/dev/null")
+                hslog("stuck in processing " .. math.floor(elapsed) .. "s, reset (audio -> " .. dest .. ")")
+                dictateCancelled = true  -- suppress the terminated task's error alert
+                if dictateTask then dictateTask:terminate() end
+                resetDictation()
+                hs.alert.show("Dictation stuck - reset. Audio kept in rescue/. Press Ctrl+D again", 4)
+            end
+        end)
         if not stopRecording() then
             -- PID file not there yet: `rec` has not spawned (opening a
             -- Bluetooth input can take over a second). A single retry at
@@ -238,6 +275,7 @@ hs.hotkey.bind({"ctrl"}, "d", function()
     -- Start recording - remember current window
     hslog("start")
     state = "recording"
+    refreshMicButton()
     dictateCancelled = false
     sourceWindow = hs.window.focusedWindow()
     createOverlay()
@@ -245,6 +283,7 @@ hs.hotkey.bind({"ctrl"}, "d", function()
 
     dictateTask = hs.task.new("/bin/zsh", function(exitCode, stdout, stderr)
         if dictateCancelled then return end
+        hslog("pipeline done: exit " .. tostring(exitCode))
 
         local text = ""
         if stdout then
@@ -297,7 +336,75 @@ hs.hotkey.bind({"ctrl"}, "d", function()
         resetDictation()
         hs.alert.show("Dictation timed out - reset", 3)
     end)
+end
+
+hs.hotkey.bind({"ctrl"}, "d", toggleDictation)
+
+-- iTerm2 mic button (2026-12-11): a click does exactly what Ctrl+D does. Sits at the
+-- right end of Claude Code's prompt row, near the window bottom, like the mic in
+-- ChatGPT's input bar. The prompt row's center is about 63pt above the window's
+-- bottom edge with Monaco 12 (rule + status line + mode line below it); with
+-- another font size, adjust MIC_BOTTOM_INSET.
+-- Shown only while iTerm2 is frontmost: a click on a background window's button
+-- would paste into whatever app actually has focus. clickActivating(false) keeps
+-- iTerm2 focused through the click, so the paste lands back in that window.
+-- Gray = idle, red = recording, blue = processing.
+local MIC_COLORS = {
+    idle       = {white = 0.45, alpha = 0.9},
+    recording  = {red = 0.85, green = 0.1, blue = 0.1, alpha = 0.95},
+    processing = {red = 0.2, green = 0.2, blue = 0.8, alpha = 0.95},
+}
+local MIC_SIZE, MIC_RIGHT_INSET, MIC_BOTTOM_INSET = 22, 14, 72  -- bottom inset = window bottom to button top
+local WHITE = {white = 1, alpha = 1}
+
+local micButton = hs.canvas.new({x = 0, y = 0, w = MIC_SIZE, h = MIC_SIZE})
+micButton:appendElements(
+    {type = "circle", action = "fill", fillColor = MIC_COLORS.idle},
+    {type = "rectangle", action = "fill", fillColor = WHITE,
+     frame = {x = 8.5, y = 4, w = 5, h = 9}, roundedRectRadii = {xRadius = 2.5, yRadius = 2.5}},
+    {type = "arc", action = "stroke", strokeColor = WHITE, strokeWidth = 1.5, arcRadii = false,
+     center = {x = 11, y = 10}, radius = 5.5, startAngle = 90, endAngle = 270},
+    {type = "segments", action = "stroke", strokeColor = WHITE, strokeWidth = 1.5,
+     coordinates = {{x = 11, y = 15.5}, {x = 11, y = 18}}},
+    {type = "segments", action = "stroke", strokeColor = WHITE, strokeWidth = 1.5,
+     coordinates = {{x = 8, y = 18}, {x = 14, y = 18}}}
+)
+micButton:level(hs.canvas.windowLevels.floating)
+micButton:behavior(hs.canvas.windowBehaviors.canJoinAllSpaces)
+micButton:clickActivating(false)
+micButton:canvasMouseEvents(true, false, false, false)
+micButton:mouseCallback(function(_, message)
+    if message == "mouseDown" then toggleDictation() end
 end)
+
+refreshMicButton = function()
+    micButton[1].fillColor = MIC_COLORS[state] or MIC_COLORS.idle
+    local app = hs.application.frontmostApplication()
+    local win = hs.window.focusedWindow()
+    if not (app and app:bundleID() == "com.googlecode.iterm2" and win
+            and win:isStandard() and not win:isFullScreen()) then
+        micButton:hide()
+        return
+    end
+    local f = win:frame()
+    micButton:topLeft({x = f.x + f.w - MIC_RIGHT_INSET - MIC_SIZE, y = f.y + f.h - MIC_BOTTOM_INSET})
+    micButton:show()
+end
+
+micWindowFilter = hs.window.filter.new(false):setAppFilter("iTerm2", {})
+micWindowFilter:subscribe({
+    hs.window.filter.windowFocused, hs.window.filter.windowUnfocused,
+    hs.window.filter.windowMoved, hs.window.filter.windowMinimized,
+    hs.window.filter.windowDestroyed, hs.window.filter.windowFullscreened,
+    hs.window.filter.windowUnfullscreened,
+}, function() refreshMicButton() end)
+micAppWatcher = hs.application.watcher.new(function(_, event)
+    if event == hs.application.watcher.activated or event == hs.application.watcher.deactivated then
+        refreshMicButton()
+    end
+end)
+micAppWatcher:start()
+refreshMicButton()
 
 -- Dictation history (2026-09-02): Ctrl+Shift+D (or a menubar item that calls showDictationHistory) lists the
 -- final text of recent dictations from dictate.log, newest first. Typing filters; choosing an
@@ -331,48 +438,3 @@ hs.hotkey.bind({"cmd", "alt", "ctrl"}, "r", function()
     os.execute("pkill -f 'rec -q /tmp/hs_dictate.wav' 2>/dev/null")
     hs.reload()
 end)
-
--- ESC handler: when a Claude-enlarged Terminal window exists, ESC restores it.
--- Otherwise ESC passes through normally (vi mode, autocomplete dismissal, etc).
--- Globals so we can inspect them via `hs -c`.
-claudeWindowStateDir = os.getenv("HOME") .. "/.claude/state/window_bounds"
-
-function anyClaudeEnlargedWindowExists()
-    local handle = io.popen("ls -A " .. claudeWindowStateDir .. " 2>/dev/null | head -1")
-    if not handle then return false end
-    local result = handle:read("*a") or ""
-    handle:close()
-    return result:len() > 0
-end
-
-claudeEscWatcher = hs.eventtap.new({hs.eventtap.event.types.keyDown}, function(event)
-    if event:getKeyCode() ~= 53 then return false end  -- 53 = ESC
-    local flags = event:getFlags()
-    if flags.cmd or flags.alt or flags.ctrl then
-        return false  -- modifier+ESC passes through
-    end
-
-    -- ESC while recording = throw the recording away, in any app.
-    if cancelDictation() then
-        return true
-    end
-
-    local frontApp = hs.application.frontmostApplication()
-    if not frontApp or frontApp:bundleID() ~= "com.apple.Terminal" then
-        return false
-    end
-
-    if not anyClaudeEnlargedWindowExists() then
-        return false
-    end
-
-    hs.alert.show("Claude window restoring...", 0.5)
-    os.execute(os.getenv("HOME") .. "/.claude/hooks/terminal_window_restore_all.sh &")
-    return true  -- consume ESC
-end)
-claudeEscWatcher:start()
-
--- Claude Code 완료 알림 토글 메뉴바 (코드는 settings repo에서 로드, 모든 Mac 공통).
-pcall(dofile, os.getenv("HOME") .. "/.claude-local/hammerspoon/claude_notify_menubar.lua")  -- claude-notify-menubar
-
-hs.alert.show("Hammerspoon loaded")

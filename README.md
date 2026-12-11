@@ -134,6 +134,12 @@ Both are on by default when a key is set and fall back to text-only correction i
 
 Three small changes from daily use. The dictated text now stays on the clipboard after the paste (a missed paste used to vanish 0.4s later; toggle with `KEEP_DICTATION_IN_CLIPBOARD`). `Ctrl+Shift+D` shows a searchable history of past dictations and copies the one you pick. And a recorder that fails to start resets the hotkey in 3 seconds instead of 5 minutes. `init.lua` also logs which app each paste went to, so "it pasted into the wrong window" is diagnosable afterwards.
 
+### v4.3 (2026-12-11): a mic button in iTerm2, sturdier stop
+
+A small gray mic button sits at the right end of Claude Code's prompt row in the focused iTerm2 window, like the mic in a chat app's input bar. A click does exactly what `Ctrl+D` does, and the button turns red while recording and blue while processing. It shows only while iTerm2 is frontmost, so the paste always lands in the window you clicked. Its height is tuned for Monaco 12; with another font size, adjust `MIC_BOTTOM_INSET` in `init.lua`.
+
+Two reliability changes ship with it. A single ESC no longer throws a recording away: it takes two ESCs within 0.8s, and a single ESC passes through to the app. And a stop that hangs in "Processing..." is escalated at 3 seconds and reset at 45, with the audio kept in a `rescue/` folder instead of lost.
+
 ### v1: Single Whisper + optional Gemini correction
 
 ```
